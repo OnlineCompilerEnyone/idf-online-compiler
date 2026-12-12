@@ -1,0 +1,293 @@
+name: ESP-IDF Compile
+
+on:
+  workflow_dispatch:
+    inputs:
+      encoded_main:
+        description: Base64 编码的 main/main.c（或 main.cpp）内容
+        required: false
+        type: string
+      main_file:
+        description: 主源文件名（main.c 或 main.cpp），默认 main.c
+        required: false
+        default: main.c
+        type: string
+      encoded_sdkconfig:
+        description: Base64 编码的 sdkconfig.defaults 内容（可选）
+        required: false
+        type: string
+      encoded_manifest:
+        description: Base64 编码的 main/idf_component.yml 内容（可选，仅 Registry 依赖）
+        required: false
+        type: string
+      project_url:
+        description: 完整 ESP-IDF 工程包的 HTTP/HTTPS 链接（ZIP 或 tar.gz，优先使用）
+        required: false
+        type: string
+      target:
+        description: 芯片目标（esp32 / esp32s3 / esp32c3 …）；Base64 模式默认 esp32，工程包模式留空则沿用工程配置
+        required: false
+        type: string
+      request_id:
+        description: 用于标识此次编译请求的唯一 ID
+        required: true
+        type: string
+      artifact_password:
+        description: 下载固件压缩包所需的密码
+        required: true
+        type: string
+      idf_version:
+        description: ESP-IDF 版本（espressif/idf 镜像 tag，例如 v6.0.2、v5.4.1、release-v5.5），留空使用 v6.0.2
+        required: false
+        type: string
+
+run-name: >-
+  ESP-IDF compile • ${{ inputs.request_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      REQUEST_ID: ${{ inputs.request_id }}
+      DEFAULT_IDF_VERSION: v6.0.2
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare project
+        id: decode
+        run: |
+          set -eo pipefail
+          event_path="$GITHUB_EVENT_PATH"
+          project_dir="$GITHUB_WORKSPACE/project"
+          default_idf="${DEFAULT_IDF_VERSION:-v6.0.2}"
+
+          main_src="$(jq -r '.inputs.encoded_main // ""' "$event_path")"
+          main_file="$(jq -r '.inputs.main_file // ""' "$event_path")"
+          sdkconfig="$(jq -r '.inputs.encoded_sdkconfig // ""' "$event_path")"
+          manifest="$(jq -r '.inputs.encoded_manifest // ""' "$event_path")"
+          project_url="$(jq -r '.inputs.project_url // ""' "$event_path")"
+          target="$(jq -r '.inputs.target // ""' "$event_path" | tr -d '[:space:]')"
+          idf_version="$(jq -r '.inputs.idf_version // ""' "$event_path" | tr -d '[:space:]')"
+          password="$(jq -r '.inputs.artifact_password // ""' "$event_path")"
+
+          if [[ -z "$password" ]]; then
+            echo "Missing required artifact password" >&2
+            exit 1
+          fi
+          echo "::add-mask::$password"
+
+          # 后端已经校验过一次，这里再兜一层，避免绕过 API 直接触发工作流
+          if [[ -n "$target" ]] && ! [[ "$target" =~ ^esp32(s2|s3|c2|c3|c5|c6|c61|h2|p4)?$ ]]; then
+            echo "不支持的 target：$target" >&2
+            exit 1
+          fi
+          if [[ -z "$idf_version" ]]; then
+            idf_version="$default_idf"
+          fi
+          if ! [[ "$idf_version" =~ ^(v[0-9]+\.[0-9]+(\.[0-9]+)?(-(beta|rc|dev)[0-9]*)?|release-v[0-9]+\.[0-9]+|latest)$ ]]; then
+            echo "idf_version 格式不正确：$idf_version（应形如 v6.0.2 / v5.4 / release-v5.5 / latest）" >&2
+            exit 1
+          fi
+
+          if [[ -n "$project_url" ]]; then
+            # 工程包优先：下载/解压失败直接终止，不回退到 Base64 输入。
+            printf '%s' "$project_url" | python3 scripts/download-project.py "$project_dir"
+            # 别处机器留下的构建目录会让 CMake 缓存失效，统一清掉
+            rm -rf "$project_dir/build"
+          else
+            if [[ -z "$main_src" ]]; then
+              echo "Missing Base64 project inputs" >&2
+              exit 1
+            fi
+            if [[ -z "$main_file" ]]; then
+              main_file="main.c"
+            fi
+            if [[ "$main_file" != "main.c" && "$main_file" != "main.cpp" ]]; then
+              echo "main_file 只能是 main.c 或 main.cpp" >&2
+              exit 1
+            fi
+            if [[ -z "$target" ]]; then
+              target="esp32"
+            fi
+            mkdir -p "$project_dir/main"
+            printf '%s' "$main_src" | base64 --decode > "$project_dir/main/$main_file"
+            {
+              echo 'cmake_minimum_required(VERSION 3.16)'
+              echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)'
+              echo 'project(firmware)'
+            } > "$project_dir/CMakeLists.txt"
+            echo "idf_component_register(SRCS \"$main_file\" INCLUDE_DIRS \".\")" > "$project_dir/main/CMakeLists.txt"
+            if [[ -n "$sdkconfig" ]]; then
+              printf '%s' "$sdkconfig" | base64 --decode > "$project_dir/sdkconfig.defaults"
+            fi
+            if [[ -n "$manifest" ]]; then
+              printf '%s' "$manifest" | base64 --decode > "$project_dir/main/idf_component.yml"
+              # 只允许 ESP Component Registry 依赖：git/本地路径/自定义源会在 runner 上拉取任意代码
+              if grep -vE '^[[:space:]]*#' "$project_dir/main/idf_component.yml" \
+                | grep -qE '(^|[[:space:]])(git|path|override_path|registry_url|service_url)[[:space:]]*:|https?://'; then
+                echo "idf_component.yml 只允许 ESP Component Registry 依赖，不允许 git / path / override_path / 远程地址" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          if [[ ! -f "$project_dir/CMakeLists.txt" ]]; then
+            echo "工程包根目录必须包含 CMakeLists.txt" >&2
+            exit 1
+          fi
+          if ! grep -qiE '^[[:space:]]*project[[:space:]]*\(' "$project_dir/CMakeLists.txt"; then
+            echo "根目录 CMakeLists.txt 缺少 project() 声明，不是 ESP-IDF 工程" >&2
+            exit 1
+          fi
+
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "idf_version=$idf_version" >> "$GITHUB_OUTPUT"
+          echo "ESP-IDF image: espressif/idf:$idf_version"
+          echo "target: ${target:-（沿用工程配置）}"
+          echo "CMakeLists.txt bytes: $(wc -c < "$project_dir/CMakeLists.txt")"
+          for file in main/main.c main/main.cpp sdkconfig.defaults main/idf_component.yml; do
+            if [[ -f "$project_dir/$file" ]]; then
+              echo "$file bytes: $(wc -c < "$project_dir/$file")"
+            fi
+          done
+
+      - name: Free disk space
+        run: |
+          # espressif/idf 镜像解压后体积较大，先腾出 runner 空间
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Pull ESP-IDF image
+        env:
+          IDF_IMAGE: espressif/idf:${{ steps.decode.outputs.idf_version }}
+        run: |
+          set -eo pipefail
+          for attempt in 1 2 3; do
+            if docker pull --quiet "$IDF_IMAGE"; then
+              exit 0
+            fi
+            echo "docker pull failed (attempt $attempt), retrying..." >&2
+            sleep 10
+          done
+          echo "::error title=docker pull failed::无法拉取 $IDF_IMAGE，请检查 idf_version 是否为存在的镜像 tag"
+          exit 1
+
+      - name: Cache ccache and components
+        uses: actions/cache@v4
+        with:
+          path: .cache-idf
+          key: idf-${{ runner.os }}-${{ steps.decode.outputs.idf_version }}-${{ steps.decode.outputs.target || 'project' }}-${{ github.run_id }}
+          restore-keys: |
+            idf-${{ runner.os }}-${{ steps.decode.outputs.idf_version }}-${{ steps.decode.outputs.target || 'project' }}-
+            idf-${{ runner.os }}-${{ steps.decode.outputs.idf_version }}-
+
+      - name: Build firmware
+        id: build
+        env:
+          IDF_IMAGE: espressif/idf:${{ steps.decode.outputs.idf_version }}
+          IDF_BUILD_TARGET: ${{ steps.decode.outputs.target }}
+        run: |
+          set -eo pipefail
+          log="$GITHUB_WORKSPACE/idf-build.log"
+          : > "$log"
+
+          set +e
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e IDF_BUILD_TARGET \
+            -e IDF_CCACHE_ENABLE=1 \
+            -e CCACHE_DIR=/work/.cache-idf/ccache \
+            -e IDF_COMPONENT_CACHE_PATH=/work/.cache-idf/components \
+            "$IDF_IMAGE" \
+            bash scripts/idf-build.sh project 2>&1 | tee -a "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$status" -ne 0 ]]; then
+            # 失败时把日志尾部打成公开 annotation，方便没有日志下载权限时排查
+            tail_text="$(tail -n 20 "$log" | tr '\n' '|' | sed 's/::/%3A%3A/g')"
+            echo "::error title=idf.py build failed (exit $status)::${tail_text}"
+          fi
+          exit "$status"
+
+      - name: Collect firmware images
+        if: steps.build.outcome == 'success'
+        env:
+          IDF_IMAGE: espressif/idf:${{ steps.decode.outputs.idf_version }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work "$IDF_IMAGE" \
+            bash scripts/collect-artifacts.sh project bundle
+
+      - name: Add build log
+        if: steps.build.outcome == 'success'
+        run: sudo cp idf-build.log bundle/build.log
+
+      - name: Package firmware
+        if: steps.build.outcome == 'success'
+        run: |
+          set -eo pipefail
+          password="$(jq -r '.inputs.artifact_password' "$GITHUB_EVENT_PATH")"
+          mkdir -p artifact
+          (
+            cd bundle
+            zip -qr -P "$password" "../artifact/firmware-${REQUEST_ID}-password.zip" .
+          )
+          ls -lh artifact
+
+      - name: Upload firmware artifact
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ env.REQUEST_ID }}
+          path: artifact
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Fix cache ownership
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" .cache-idf 2>/dev/null || true
+
+      - name: Publish summary
+        if: always()
+        env:
+          IDF_VERSION_USED: ${{ steps.decode.outputs.idf_version }}
+          TARGET_USED: ${{ steps.decode.outputs.target }}
+        run: |
+          summary="$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "### ESP-IDF 编译结果"
+            echo
+            echo "- 请求 ID：\`$REQUEST_ID\`"
+            echo "- ESP-IDF：\`${IDF_VERSION_USED:-未知}\`"
+            echo "- Target：\`${TARGET_USED:-沿用工程配置}\`"
+            echo "- 编译状态：${{ job.status }}"
+            echo "- 压缩包：\`artifact/firmware-$REQUEST_ID-password.zip\`（下载后需使用页面展示的密码解压）"
+            echo
+            echo "下载产物：Workflow 运行页底部的 \`firmware-$REQUEST_ID\` Artifacts。"
+          } >> "$summary"
+
+          if [[ '${{ job.status }}' != 'success' ]]; then
+            {
+              echo
+              echo "#### 编译错误日志（尾部）"
+              echo
+              echo '```'
+              if [[ -f "$GITHUB_WORKSPACE/idf-build.log" ]]; then
+                tail -n 60 "$GITHUB_WORKSPACE/idf-build.log"
+              else
+                echo "（未找到编译日志）"
+              fi
+              echo '```'
+            } >> "$summary"
+          fi

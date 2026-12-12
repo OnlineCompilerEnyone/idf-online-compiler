@@ -1,0 +1,21 @@
+node_modules/
+dist/
+frontend/node_modules/
+frontend/dist/
+*.log
+.DS_Store
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.wrangler/
+/.agent-shell/
+# ESP-IDF 本地构建产物（本地验证时会生成）
+build/
+managed_components/
+.cache-idf/
+idf-build.log
+project/
+bundle/
+artifact/
+# Skill 的本地 GitHub token
+github_action_token.env
