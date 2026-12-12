@@ -161,12 +161,6 @@ jobs:
             fi
           done
 
-      - name: Free disk space
-        run: |
-          # espressif/idf 镜像解压后体积较大，先腾出 runner 空间
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h /
-
       - name: Pull ESP-IDF image
         env:
           IDF_IMAGE: espressif/idf:${{ steps.decode.outputs.idf_version }}
